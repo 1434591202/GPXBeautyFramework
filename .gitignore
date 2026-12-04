@@ -1,0 +1,4 @@
+Vendor/
+build/
+*.zip
+.DS_Store

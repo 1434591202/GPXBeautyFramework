@@ -1,0 +1,8 @@
+# Shell scripts must keep LF, or they fail on the macOS runner with
+# "bad interpreter: /bin/bash^M".
+*.sh text eol=lf
+
+# Binary artifacts
+*.framework binary
+*.a binary
+*.zip binary

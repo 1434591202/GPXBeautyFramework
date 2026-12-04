@@ -1,0 +1,73 @@
+name: Build GPXBeauty.framework
+
+# Builds the Objective-C facade over GPUPixel on a macOS runner, so the
+# uni-app UTS plugin can `import GPXBeauty` from Swift. DCloud's UTS compiler
+# only collects .swift files and provides no Swift bridging header, so the
+# C++ boundary has to be precompiled somewhere with Xcode. This is that place.
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - '**.md'
+  pull_request:
+  workflow_dispatch:   # allow manual runs from the Actions tab
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          clang --version
+
+      - name: Fetch gpupixel.framework
+        run: |
+          chmod +x fetch_vendor.sh
+          ./fetch_vendor.sh
+
+      - name: Build GPXBeauty.framework
+        run: |
+          chmod +x build.sh
+          ./build.sh Vendor/gpupixel.framework build
+
+      - name: Verify output
+        run: |
+          FW=build/GPXBeauty.framework
+          echo "--- architecture ---"
+          lipo -info "$FW/GPXBeauty"
+          echo "--- expected arm64 ---"
+          lipo -info "$FW/GPXBeauty" | grep -q arm64
+          echo "--- headers ---"
+          test -f "$FW/Headers/GPXBeauty.h"
+          echo "--- resources ---"
+          test -d "$FW/res"
+          test -d "$FW/models"
+          test -f "$FW/models/face_det.mars_model"
+          echo "--- module map ---"
+          test -f "$FW/Modules/module.modulemap"
+          echo "--- embedded gpupixel ---"
+          test -d "$FW/Frameworks/gpupixel.framework"
+          echo "All checks passed."
+
+      - name: Package
+        run: |
+          cd build
+          zip -qry GPXBeauty.framework.zip GPXBeauty.framework
+          shasum -a 256 GPXBeauty.framework.zip | tee GPXBeauty.framework.zip.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GPXBeauty.framework
+          path: |
+            build/GPXBeauty.framework.zip
+            build/GPXBeauty.framework.zip.sha256
+          retention-days: 90

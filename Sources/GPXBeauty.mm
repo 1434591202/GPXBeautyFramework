@@ -1,0 +1,392 @@
+//
+//  GPXBeauty.mm
+//  GPXBeauty.framework
+//
+//  Objective-C++ implementation. All GPUPixel C++ usage lives here.
+//
+//  Notes from the Android implementation, kept so the same mistakes are not
+//  repeated on iOS:
+//
+//  1. HueFilter is never attached. Its default hueAdjustment is 90 degrees,
+//     which rotates the whole picture and turns skin green.
+//  2. Lipstick blend_level must be 0 when disabled, never -1: the shader does
+//     fgColor *= intensity, and a negative value flips alpha, inverting lips.
+//  3. thin_face <= 0.0625 and big_eye <= 0.25 are the official upper bounds.
+//     Going beyond deforms the face mesh.
+//  4. Every Filter::Create is null-checked. A missing filter must degrade,
+//     never break the chain (that shows up as a black preview).
+//  5. Face detection runs on the same frame that gets rendered, otherwise
+//     makeup lags behind the face.
+//
+
+#import "GPXBeauty.h"
+
+#include <memory>
+#include <vector>
+#include <string>
+
+#include "gpupixel/gpupixel.h"
+
+using namespace gpupixel;
+
+// C++ state kept in one struct so the ObjC class holds only a pointer.
+struct GPXState {
+    std::shared_ptr<SourceRawData> source;
+    std::shared_ptr<LipstickFilter> lipstick;
+    std::shared_ptr<BeautyFaceFilter> beauty;
+    std::shared_ptr<FaceReshapeFilter> reshape;
+    std::shared_ptr<ContrastFilter> contrast;
+    std::shared_ptr<SaturationFilter> saturation;
+    std::shared_ptr<ExposureFilter> exposure;
+    std::shared_ptr<GrayscaleFilter> grayscale;
+    std::shared_ptr<FaceDetector> faceDetector;
+    std::shared_ptr<SinkView> preview;
+    std::shared_ptr<SinkRawData> capture;
+    std::shared_ptr<Source> tail;
+    bool grayAttached = false;
+};
+
+@interface GPXBeauty () {
+    GPXState *_state;
+    BOOL _ready;
+    BOOL _beautyEnabled;
+    NSInteger _filterStyle;
+    float _smooth;
+    float _whiteness;
+    float _thinFace;
+    float _bigEye;
+    float _lipstick;
+    CGSize _inputSize;
+}
+@end
+
+@implementation GPXBeauty
+
++ (instancetype)shared {
+    static GPXBeauty *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[GPXBeauty alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _state = new GPXState();
+        _ready = NO;
+        _beautyEnabled = YES;
+        _filterStyle = 0;
+        _smooth = 0.5f;
+        _whiteness = 0.5f;
+        _thinFace = 0.3f;
+        _bigEye = 0.2f;
+        _lipstick = 0.0f;
+        _inputSize = CGSizeZero;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    delete _state;
+    _state = nullptr;
+}
+
+#pragma mark - Setup
+
+- (GPXInitResult)setupWithError:(NSError **)error {
+    if (_ready) {
+        return GPXInitResultOK;
+    }
+
+    // res/ and models/ are shipped inside this framework bundle by the build script.
+    NSBundle *bundle = [NSBundle bundleForClass:[GPXBeauty class]];
+    NSString *root = [bundle bundlePath];
+    NSString *resDir = [bundle pathForResource:@"res" ofType:nil];
+
+    if (resDir.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"GPXBeauty"
+                                         code:GPXInitResultResourcePathMissing
+                                     userInfo:@{NSLocalizedDescriptionKey:
+                                                    @"res/ not found in GPXBeauty.framework"}];
+        }
+        return GPXInitResultResourcePathMissing;
+    }
+
+    // SetResourcePath expects the parent that contains res/ and models/.
+    GPUPixel::SetResourcePath(std::string([root UTF8String]));
+
+    [self buildPipeline];
+    _ready = YES;
+    return GPXInitResultOK;
+}
+
+- (void)buildPipeline {
+    _state->source = SourceRawData::Create();
+    _state->lipstick = LipstickFilter::Create();
+    _state->beauty = BeautyFaceFilter::Create();
+    _state->reshape = FaceReshapeFilter::Create();
+    _state->contrast = ContrastFilter::Create();
+    _state->saturation = SaturationFilter::Create();
+    _state->exposure = ExposureFilter::Create();
+    _state->grayscale = GrayscaleFilter::Create();
+    _state->capture = SinkRawData::Create();
+
+    if (!_state->source) {
+        NSLog(@"[GPXBeauty] SourceRawData creation failed; pipeline not built");
+        return;
+    }
+
+    // Same order as Android: camera -> lipstick -> beauty -> reshape -> color -> sink
+    std::shared_ptr<Source> tail = _state->source;
+
+    auto append = [&tail](std::shared_ptr<Filter> f) {
+        if (!f) {
+            return;
+        }
+        tail->AddSink(f);
+        tail = f;
+    };
+
+    append(_state->lipstick);
+    append(_state->beauty);
+    append(_state->reshape);
+    append(_state->contrast);
+    append(_state->saturation);
+    append(_state->exposure);
+
+    if (_state->capture) {
+        tail->AddSink(_state->capture);
+    }
+    _state->tail = tail;
+
+    [self applyBeautyValues];
+    [self applyFilterStyle];
+}
+
+#pragma mark - Preview
+
+- (BOOL)attachPreviewToView:(UIView *)view error:(NSError **)error {
+    if (!view || !_state->tail) {
+        return NO;
+    }
+    if (_state->preview) {
+        [self detachPreview];
+    }
+    // SinkView creates an internal CAEAGLLayer subview on the supplied UIView.
+    _state->preview = SinkView::Create((__bridge void *)view);
+    if (!_state->preview) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"GPXBeauty"
+                                         code:GPXInitResultFailed
+                                     userInfo:@{NSLocalizedDescriptionKey:
+                                                    @"SinkView creation failed"}];
+        }
+        return NO;
+    }
+    _state->tail->AddSink(_state->preview);
+    return YES;
+}
+
+- (void)detachPreview {
+    if (!_state->preview) {
+        return;
+    }
+    if (_state->tail) {
+        _state->tail->RemoveSink(_state->preview);
+    }
+    _state->preview.reset();
+}
+
+#pragma mark - Frames
+
+- (BOOL)processBGRAData:(const void *)data
+                  width:(int)width
+                 height:(int)height
+            bytesPerRow:(int)bytesPerRow {
+    if (!_ready || !_state->source || !data || width <= 0 || height <= 0) {
+        return NO;
+    }
+    _inputSize = CGSizeMake(width, height);
+    _state->source->ProcessData((const uint8_t *)data, width, height, bytesPerRow,
+                                GPUPIXEL_FRAME_TYPE_BGRA);
+    return YES;
+}
+
+- (void)detectAndApplyLandmarksForBGRAData:(const void *)data
+                                     width:(int)width
+                                    height:(int)height
+                               bytesPerRow:(int)bytesPerRow {
+    if (!_state->faceDetector) {
+        _state->faceDetector = FaceDetector::Create();
+        if (!_state->faceDetector) {
+            return;
+        }
+    }
+    if (!data) {
+        return;
+    }
+    std::vector<float> landmarks = _state->faceDetector->Detect(
+        (const uint8_t *)data, width, height, bytesPerRow,
+        GPUPIXEL_MODE_FMT_VIDEO, GPUPIXEL_FRAME_TYPE_BGRA);
+    if (landmarks.empty()) {
+        return;  // no face this frame: keep previous landmarks
+    }
+    if (_state->reshape) {
+        _state->reshape->SetFaceLandmarks(landmarks);
+    }
+    if (_state->lipstick) {
+        _state->lipstick->SetFaceLandmarks(landmarks);
+    }
+}
+
+#pragma mark - Beauty
+
+- (void)setSmooth:(float)smooth { _smooth = smooth; [self applyBeautyValues]; }
+- (void)setWhiteness:(float)whiteness { _whiteness = whiteness; [self applyBeautyValues]; }
+- (void)setThinFace:(float)thinFace { _thinFace = thinFace; [self applyBeautyValues]; }
+- (void)setBigEye:(float)bigEye { _bigEye = bigEye; [self applyBeautyValues]; }
+- (void)setLipstick:(float)lipstick { _lipstick = lipstick; [self applyBeautyValues]; }
+
+- (void)setBeautyEnabled:(BOOL)enabled {
+    _beautyEnabled = enabled;
+    [self applyBeautyValues];
+}
+
+- (void)applyBeautyValues {
+    if (!_state) {
+        return;
+    }
+    BOOL on = _beautyEnabled;
+
+    if (_state->beauty) {
+        float smooth = on ? (_smooth - 0.25f) * 1.4f : -1.0f;
+        float white = on ? (_whiteness - 0.25f) * 1.4f : 0.0f;
+        _state->beauty->SetBlurAlpha(smooth);
+        _state->beauty->SetWhite(white);
+    }
+    if (_state->reshape) {
+        _state->reshape->SetFaceSlimLevel(on ? _thinFace * 0.0625f : 0.0f);
+        _state->reshape->SetEyeZoomLevel(on ? _bigEye * 0.25f : 0.0f);
+    }
+    if (_state->lipstick) {
+        _state->lipstick->SetBlendLevel(on ? _lipstick : 0.0f);
+    }
+}
+
+#pragma mark - Filter style
+
+- (void)setFilterStyle:(NSInteger)style {
+    _filterStyle = style;
+    [self applyFilterStyle];
+}
+
+- (void)applyFilterStyle {
+    if (!_state) {
+        return;
+    }
+    float contrast = 1.0f;
+    float saturation = 1.0f;
+    float exposure = 0.0f;
+    BOOL wantGray = NO;
+
+    switch (_filterStyle) {
+        case 1: contrast = 1.04f; saturation = 1.10f; exposure = 0.10f; break;
+        case 2: contrast = 0.94f; saturation = 1.18f; exposure = 0.16f; break;
+        case 3: contrast = 1.10f; saturation = 0.88f; exposure = -0.04f; break;
+        case 4: contrast = 1.12f; saturation = 1.00f; exposure = 0.05f; wantGray = YES; break;
+        case 5: contrast = 1.02f; saturation = 1.28f; exposure = 0.14f; break;
+        default: break;
+    }
+
+    if (_state->contrast) { _state->contrast->setContrast(contrast); }
+    if (_state->saturation) { _state->saturation->setSaturation(wantGray ? 1.0f : saturation); }
+    if (_state->exposure) { _state->exposure->SetExposure(exposure); }
+
+    [self setGrayAttached:wantGray];
+}
+
+/// GrayscaleFilter has no adjustable strength: attached means fully gray, so the
+/// only way to toggle it is by rewriting the graph.
+- (void)setGrayAttached:(BOOL)attach {
+    if (!_state->grayscale || attach == _state->grayAttached || !_state->tail) {
+        return;
+    }
+    _state->grayAttached = attach;
+    auto gray = _state->grayscale;
+
+    if (attach) {
+        _state->tail->RemoveSink(_state->preview);
+        _state->tail->RemoveSink(_state->capture);
+        _state->tail->AddSink(gray);
+        if (_state->preview) { gray->AddSink(_state->preview); }
+        if (_state->capture) { gray->AddSink(_state->capture); }
+    } else {
+        _state->tail->RemoveSink(gray);
+        gray->RemoveAllSinks();
+        if (_state->preview) { _state->tail->AddSink(_state->preview); }
+        if (_state->capture) { _state->tail->AddSink(_state->capture); }
+    }
+}
+
+- (void)setFaceLandmarks:(NSArray<NSNumber *> *)landmarks {
+    if (!_state || landmarks == nil || landmarks.count == 0) {
+        return;
+    }
+    std::vector<float> pts;
+    pts.reserve(landmarks.count);
+    for (NSNumber *n in landmarks) {
+        pts.push_back(n.floatValue);
+    }
+    if (_state->reshape) { _state->reshape->SetFaceLandmarks(pts); }
+    if (_state->lipstick) { _state->lipstick->SetFaceLandmarks(pts); }
+}
+
+#pragma mark - Output
+
+- (NSData *)copyCurrentI420WithSize:(NSUInteger *)sizeOut {
+    if (sizeOut) { *sizeOut = 0; }
+    if (!_state->capture) {
+        return nil;
+    }
+    const uint8_t *buf = _state->capture->GetI420Buffer();
+    int w = _state->capture->GetWidth();
+    int h = _state->capture->GetHeight();
+    if (!buf || w <= 0 || h <= 0) {
+        return nil;
+    }
+    NSUInteger size = (NSUInteger)(w * h * 3 / 2);
+    if (sizeOut) { *sizeOut = size; }
+    return [NSData dataWithBytes:buf length:size];
+}
+
+- (CGSize)inputSize { return _inputSize; }
+- (BOOL)isReady { return _ready; }
+
+- (BOOL)isFaceDetectAvailable {
+    NSBundle *bundle = [NSBundle bundleForClass:[GPXBeauty class]];
+    return [bundle pathForResource:@"models" ofType:nil].length > 0;
+}
+
+- (void)teardown {
+    [self detachPreview];
+    if (_state) {
+        _state->source.reset();
+        _state->beauty.reset();
+        _state->reshape.reset();
+        _state->lipstick.reset();
+        _state->contrast.reset();
+        _state->saturation.reset();
+        _state->exposure.reset();
+        _state->grayscale.reset();
+        _state->faceDetector.reset();
+        _state->capture.reset();
+        _state->tail.reset();
+        _state->grayAttached = false;
+    }
+    _ready = NO;
+}
+
+@end
