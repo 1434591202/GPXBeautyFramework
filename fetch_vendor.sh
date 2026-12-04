@@ -29,8 +29,15 @@ curl -fL --retry 3 --retry-delay 5 -o "$ZIP" "$URL"
 echo "== Verifying checksum =="
 # Known hash for v1.3.1; update when bumping the version.
 EXPECTED="98A648E4AC6F1B41CAF20B5F45426AADE7BF7F5A4384918A6AC0E8A4FE51A7E9"
-ACTUAL=$(shasum -a 256 "$ZIP" | awk '{print toupper($1)}')
-if [ "$VERSION" = "v1.3.1" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
+if command -v shasum >/dev/null 2>&1; then
+  ACTUAL=$(shasum -a 256 "$ZIP" | awk '{print toupper($1)}')
+elif command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL=$(sha256sum "$ZIP" | awk '{print toupper($1)}')
+else
+  ACTUAL=""
+  echo "NOTE: no shasum/sha256sum available, skipping verification"
+fi
+if [ -n "$ACTUAL" ] && [ "$VERSION" = "v1.3.1" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
   echo "WARNING: checksum mismatch"
   echo "  expected: $EXPECTED"
   echo "  actual:   $ACTUAL"
