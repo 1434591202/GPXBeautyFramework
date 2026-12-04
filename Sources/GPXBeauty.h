@@ -6,14 +6,22 @@
 //
 //  Why this framework exists:
 //  DCloud's UTS compiler only collects `.swift` files from a plugin's app-ios
-//  directory, and it does not generate a Swift bridging header. As a result,
-//  Swift code inside the plugin cannot see ObjC headers, and Swift cannot call
-//  C++ classes directly (that needs -cxx-interop, which DCloud does not enable).
+//  directory (utils.js -> copyPlatformNativeLanguageFiles(..., ['.swift'])),
+//  and it does not generate a Swift bridging header. Swift also cannot call
+//  C++ classes without -cxx-interop, which DCloud does not enable. So the C++
+//  boundary is compiled here, on macOS, into a framework that exposes only
+//  Objective-C. The plugin then does `import GPXBeauty`.
 //
-//  So the C++ boundary is compiled here, on macOS, into a framework that
-//  exposes only ObjC. The plugin then simply does `import GPXBeauty`.
+//  Swift interop rules obeyed by this header:
+//  - No NSError** out-parameters. Swift rewrites such methods into throwing
+//    ones and renames them, which makes the call site unpredictable. Errors are
+//    reported through a status code plus -lastErrorMessage instead.
+//  - No NS_ENUM. Swift strips the type prefix from the case names, and whether
+//    a given name survives is easy to get wrong. Plain NSInteger codes are used.
+//  - Every method carries an explicit NS_SWIFT_NAME so the Swift signature is
+//    fixed here rather than inferred by the importer.
 //
-//  Everything in this header is ObjC-safe: no C++ types may appear.
+//  Nothing C++ may appear in this header (no std::shared_ptr etc.).
 //
 
 #import <Foundation/Foundation.h>
@@ -22,65 +30,83 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef NS_ENUM(NSInteger, GPXInitResult) {
-    GPXInitResultOK = 0,
-    GPXInitResultResourcePathMissing = 1,
-    GPXInitResultFailed = 2,
-};
+/// Status codes returned by -setup. 0 means success.
+/// 1 = resource path missing, 2 = pipeline/initialisation failed.
+FOUNDATION_EXPORT NSInteger const GPXSetupResultOK;
+FOUNDATION_EXPORT NSInteger const GPXSetupResultResourcePathMissing;
+FOUNDATION_EXPORT NSInteger const GPXSetupResultFailed;
 
 @interface GPXBeauty : NSObject
 
-/// Shared instance. GPUPixel keeps a single global GL context.
-+ (instancetype)shared;
+/// Shared instance. GPUPixel keeps a single global GL context, so this must be
+/// a singleton.
++ (instancetype)shared NS_SWIFT_NAME(shared());
 
-/// Initializes GPUPixel and locates res/ + models/ inside this framework bundle.
-- (GPXInitResult)setupWithError:(NSError * _Nullable * _Nullable)error;
+/// Initializes GPUPixel and locates res/ + models/ inside this framework
+/// bundle. Returns 0 on success; see -lastErrorMessage on failure.
+- (NSInteger)setup NS_SWIFT_NAME(setup());
 
-- (BOOL)isReady;
+- (BOOL)isReady NS_SWIFT_NAME(isReady());
 
-/// Whether the face model files are present.
-- (BOOL)isFaceDetectAvailable;
+/// Whether the face model files shipped with the framework are present.
+- (BOOL)isFaceDetectAvailable NS_SWIFT_NAME(isFaceDetectAvailable());
 
-/// Creates the GPUPixel render target inside the given view.
-- (BOOL)attachPreviewToView:(UIView *)view error:(NSError * _Nullable * _Nullable)error;
+/// Human readable description of the last failure, or nil.
+- (nullable NSString *)lastErrorMessage NS_SWIFT_NAME(lastErrorMessage());
 
-- (void)detachPreview;
+/// Creates the GPUPixel render target inside the given view. Returns YES on
+/// success. iOS uses SinkView (Android uses SinkSurface); GPUPixel adds its own
+/// CAEAGLLayer subview.
+- (BOOL)attachPreviewToView:(UIView *)view NS_SWIFT_NAME(attachPreview(to:));
 
-/// Feeds one camera frame. BGRA is what AVCapture delivers by default.
+- (void)detachPreview NS_SWIFT_NAME(detachPreview());
+
+/// Feeds one camera frame as BGRA, which is what AVCapture delivers by default.
 - (BOOL)processBGRAData:(const void *)data
                   width:(int)width
                  height:(int)height
-            bytesPerRow:(int)bytesPerRow;
+            bytesPerRow:(int)bytesPerRow
+    NS_SWIFT_NAME(processBGRAData(_:width:height:bytesPerRow:));
 
-// --- Beauty, all 0..1 ---
-- (void)setSmooth:(float)smooth;
-- (void)setWhiteness:(float)whiteness;
-- (void)setThinFace:(float)thinFace;
-- (void)setBigEye:(float)bigEye;
-/// Must be 0 when disabled, never -1: the shader inverts lips on negative alpha.
-- (void)setLipstick:(float)lipstick;
-- (void)setBeautyEnabled:(BOOL)enabled;
+/// Runs face detection on this frame and pushes landmarks into the filters.
+/// Call before -processBGRAData for the same frame, otherwise makeup lags.
+- (void)detectAndApplyLandmarksBGRAData:(const void *)data
+                                  width:(int)width
+                                 height:(int)height
+                            bytesPerRow:(int)bytesPerRow
+    NS_SWIFT_NAME(detectAndApplyLandmarks(_:width:height:bytesPerRow:));
 
-/// 0 none / 1 natural / 2 warm / 3 cool / 4 mono / 5 fresh
-- (void)setFilterStyle:(NSInteger)style;
+// --- Beauty parameters, all 0..1 ---
+
+- (void)setSmooth:(float)smooth NS_SWIFT_NAME(setSmooth(_:));
+- (void)setWhiteness:(float)whiteness NS_SWIFT_NAME(setWhiteness(_:));
+/// Input 0..1; scaled internally to the official 0.0625 upper bound.
+- (void)setThinFace:(float)thinFace NS_SWIFT_NAME(setThinFace(_:));
+/// Input 0..1; scaled internally to the official 0.25 upper bound.
+- (void)setBigEye:(float)bigEye NS_SWIFT_NAME(setBigEye(_:));
+/// Must be 0 when disabled, never -1: the shader flips alpha and inverts lips.
+- (void)setLipstick:(float)lipstick NS_SWIFT_NAME(setLipstick(_:));
+- (void)setBeautyEnabled:(BOOL)enabled NS_SWIFT_NAME(setBeautyEnabled(_:));
+
+/// Style filter: 0 none / 1 natural / 2 warm / 3 cool / 4 mono / 5 fresh
+- (void)setFilterStyle:(NSInteger)style NS_SWIFT_NAME(setFilterStyle(_:));
 
 /// Normalized landmarks. nil keeps the previous frame's result.
-- (void)setFaceLandmarks:(nullable NSArray<NSNumber *> *)landmarks;
+- (void)setFaceLandmarks:(nullable NSArray<NSNumber *> *)landmarks
+    NS_SWIFT_NAME(setFaceLandmarks(_:));
 
 /// Current processed frame as I420, for the video encoder.
-- (nullable NSData *)copyCurrentI420WithSize:(NSUInteger *)sizeOut;
+- (nullable NSData *)copyCurrentI420 NS_SWIFT_NAME(copyCurrentI420());
 
-/// Current processing size in pixels.
-- (CGSize)inputSize;
+/// Size of the last processed frame in pixels.
+- (NSInteger)outputWidth NS_SWIFT_NAME(outputWidth());
+- (NSInteger)outputHeight NS_SWIFT_NAME(outputHeight());
 
-/// Detects faces on the given BGRA buffer and pushes landmarks into the filters.
-/// Runs synchronously on the calling thread; call once per frame before process.
-- (void)detectAndApplyLandmarksForBGRAData:(const void *)data
-                                     width:(int)width
-                                    height:(int)height
-                               bytesPerRow:(int)bytesPerRow;
+/// Current processing size in points, for display purposes.
+- (CGSize)inputSize NS_SWIFT_NAME(inputSize());
 
-- (void)teardown;
+/// Releases all filters and the pipeline.
+- (void)teardown NS_SWIFT_NAME(teardown());
 
 @end
 

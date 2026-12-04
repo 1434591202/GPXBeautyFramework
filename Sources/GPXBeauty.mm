@@ -4,19 +4,21 @@
 //
 //  Objective-C++ implementation. All GPUPixel C++ usage lives here.
 //
-//  Notes from the Android implementation, kept so the same mistakes are not
-//  repeated on iOS:
+//  Swift interop notes (see GPXBeauty.h for the full rationale):
+//  - No NSError** out-parameters: failures are reported via a status code plus
+//    -lastErrorMessage, so the Swift signature stays predictable.
+//  - No NS_ENUM: plain NSInteger codes avoid case-name rewriting by the importer.
 //
+//  Lessons carried over from the Android implementation:
 //  1. HueFilter is never attached. Its default hueAdjustment is 90 degrees,
 //     which rotates the whole picture and turns skin green.
 //  2. Lipstick blend_level must be 0 when disabled, never -1: the shader does
-//     fgColor *= intensity, and a negative value flips alpha, inverting lips.
-//  3. thin_face <= 0.0625 and big_eye <= 0.25 are the official upper bounds.
-//     Going beyond deforms the face mesh.
-//  4. Every Filter::Create is null-checked. A missing filter must degrade,
-//     never break the chain (that shows up as a black preview).
-//  5. Face detection runs on the same frame that gets rendered, otherwise
-//     makeup lags behind the face.
+//     fgColor *= intensity and a negative value flips alpha, inverting lips.
+//  3. thin_face <= 0.0625 and big_eye <= 0.25 are the official upper bounds;
+//     beyond that the face mesh deforms.
+//  4. Every Filter::Create is null-checked. A missing filter must degrade, not
+//     break the chain (which shows up as a black preview).
+//  5. Face detection runs on the same frame that is rendered, or makeup lags.
 //
 
 #import "GPXBeauty.h"
@@ -29,7 +31,11 @@
 
 using namespace gpupixel;
 
-// C++ state kept in one struct so the ObjC class holds only a pointer.
+NSInteger const GPXSetupResultOK = 0;
+NSInteger const GPXSetupResultResourcePathMissing = 1;
+NSInteger const GPXSetupResultFailed = 2;
+
+// C++ state kept in one struct; the ObjC object holds only a pointer to it.
 struct GPXState {
     std::shared_ptr<SourceRawData> source;
     std::shared_ptr<LipstickFilter> lipstick;
@@ -57,6 +63,7 @@ struct GPXState {
     float _bigEye;
     float _lipstick;
     CGSize _inputSize;
+    NSString *_lastError;
 }
 @end
 
@@ -84,6 +91,7 @@ struct GPXState {
         _bigEye = 0.2f;
         _lipstick = 0.0f;
         _inputSize = CGSizeZero;
+        _lastError = nil;
     }
     return self;
 }
@@ -93,34 +101,42 @@ struct GPXState {
     _state = nullptr;
 }
 
+- (NSString *)lastErrorMessage {
+    return _lastError;
+}
+
+- (void)setLastError:(NSString *)message {
+    _lastError = [message copy];
+}
+
 #pragma mark - Setup
 
-- (GPXInitResult)setupWithError:(NSError **)error {
+- (NSInteger)setup {
     if (_ready) {
-        return GPXInitResultOK;
+        return GPXSetupResultOK;
     }
 
-    // res/ and models/ are shipped inside this framework bundle by the build script.
+    // res/ and models/ are shipped inside this framework bundle by build.sh.
     NSBundle *bundle = [NSBundle bundleForClass:[GPXBeauty class]];
     NSString *root = [bundle bundlePath];
     NSString *resDir = [bundle pathForResource:@"res" ofType:nil];
 
     if (resDir.length == 0) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"GPXBeauty"
-                                         code:GPXInitResultResourcePathMissing
-                                     userInfo:@{NSLocalizedDescriptionKey:
-                                                    @"res/ not found in GPXBeauty.framework"}];
-        }
-        return GPXInitResultResourcePathMissing;
+        [self setLastError:@"res/ not found inside GPXBeauty.framework"];
+        return GPXSetupResultResourcePathMissing;
     }
 
-    // SetResourcePath expects the parent that contains res/ and models/.
+    // SetResourcePath expects the parent directory containing res/ and models/.
     GPUPixel::SetResourcePath(std::string([root UTF8String]));
 
     [self buildPipeline];
+    if (!_state->source) {
+        [self setLastError:@"SourceRawData creation failed; GPUPixel pipeline not built"];
+        return GPXSetupResultFailed;
+    }
+
     _ready = YES;
-    return GPXInitResultOK;
+    return GPXSetupResultOK;
 }
 
 - (void)buildPipeline {
@@ -135,11 +151,11 @@ struct GPXState {
     _state->capture = SinkRawData::Create();
 
     if (!_state->source) {
-        NSLog(@"[GPXBeauty] SourceRawData creation failed; pipeline not built");
         return;
     }
 
-    // Same order as Android: camera -> lipstick -> beauty -> reshape -> color -> sink
+    // Same chain order as Android:
+    // camera -> lipstick -> beauty -> reshape -> colour -> sinks
     std::shared_ptr<Source> tail = _state->source;
 
     auto append = [&tail](std::shared_ptr<Filter> f) {
@@ -168,22 +184,18 @@ struct GPXState {
 
 #pragma mark - Preview
 
-- (BOOL)attachPreviewToView:(UIView *)view error:(NSError **)error {
+- (BOOL)attachPreviewToView:(UIView *)view {
     if (!view || !_state->tail) {
+        [self setLastError:@"pipeline not ready"];
         return NO;
     }
     if (_state->preview) {
         [self detachPreview];
     }
-    // SinkView creates an internal CAEAGLLayer subview on the supplied UIView.
+    // SinkView creates its own CAEAGLLayer subview inside the supplied UIView.
     _state->preview = SinkView::Create((__bridge void *)view);
     if (!_state->preview) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"GPXBeauty"
-                                         code:GPXInitResultFailed
-                                     userInfo:@{NSLocalizedDescriptionKey:
-                                                    @"SinkView creation failed"}];
-        }
+        [self setLastError:@"SinkView creation failed"];
         return NO;
     }
     _state->tail->AddSink(_state->preview);
@@ -215,24 +227,24 @@ struct GPXState {
     return YES;
 }
 
-- (void)detectAndApplyLandmarksForBGRAData:(const void *)data
-                                     width:(int)width
-                                    height:(int)height
-                               bytesPerRow:(int)bytesPerRow {
+- (void)detectAndApplyLandmarksBGRAData:(const void *)data
+                                  width:(int)width
+                                 height:(int)height
+                            bytesPerRow:(int)bytesPerRow {
+    if (!data || width <= 0 || height <= 0) {
+        return;
+    }
     if (!_state->faceDetector) {
         _state->faceDetector = FaceDetector::Create();
         if (!_state->faceDetector) {
             return;
         }
     }
-    if (!data) {
-        return;
-    }
     std::vector<float> landmarks = _state->faceDetector->Detect(
         (const uint8_t *)data, width, height, bytesPerRow,
         GPUPIXEL_MODE_FMT_VIDEO, GPUPIXEL_FRAME_TYPE_BGRA);
     if (landmarks.empty()) {
-        return;  // no face this frame: keep previous landmarks
+        return;  // no face this frame: keep the previous landmarks
     }
     if (_state->reshape) {
         _state->reshape->SetFaceLandmarks(landmarks);
@@ -346,8 +358,7 @@ struct GPXState {
 
 #pragma mark - Output
 
-- (NSData *)copyCurrentI420WithSize:(NSUInteger *)sizeOut {
-    if (sizeOut) { *sizeOut = 0; }
+- (NSData *)copyCurrentI420 {
     if (!_state->capture) {
         return nil;
     }
@@ -358,8 +369,15 @@ struct GPXState {
         return nil;
     }
     NSUInteger size = (NSUInteger)(w * h * 3 / 2);
-    if (sizeOut) { *sizeOut = size; }
     return [NSData dataWithBytes:buf length:size];
+}
+
+- (NSInteger)outputWidth {
+    return _state->capture ? _state->capture->GetWidth() : 0;
+}
+
+- (NSInteger)outputHeight {
+    return _state->capture ? _state->capture->GetHeight() : 0;
 }
 
 - (CGSize)inputSize { return _inputSize; }
