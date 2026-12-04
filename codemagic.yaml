@@ -1,0 +1,59 @@
+# Codemagic CI config for building GPXBeauty.framework.
+#
+# Backup plan: GitHub-hosted macOS runners sometimes fail to be assigned
+# ("The job was not acquired by Runner of type hosted"), which cancels the job
+# with zero steps. Codemagic gives 500 free macOS minutes per month and needs
+# no credit card, so it is a practical fallback.
+#
+# Usage:
+#   1. Sign in at https://codemagic.io with the GitHub account
+#   2. Add this repository
+#   3. Codemagic picks up this file automatically
+#   4. Run the workflow; download GPXBeauty.framework.zip from artifacts
+
+workflows:
+  gpxbeauty-ios:
+    name: Build GPXBeauty.framework
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        # v1.3.1 matches the Android implementation's API surface
+        GPU_VERSION: "v1.3.1"
+    scripts:
+      - name: Show toolchain
+        script: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          clang --version
+
+      - name: Fetch gpupixel.framework
+        script: |
+          chmod +x fetch_vendor.sh
+          ./fetch_vendor.sh "$GPU_VERSION"
+
+      - name: Build GPXBeauty.framework
+        script: |
+          chmod +x build.sh
+          ./build.sh Vendor/gpupixel.framework build
+
+      - name: Verify output
+        script: |
+          FW=build/GPXBeauty.framework
+          lipo -info "$FW/GPXBeauty" | grep -q arm64
+          test -f "$FW/Headers/GPXBeauty.h"
+          test -d "$FW/res"
+          test -f "$FW/models/face_det.mars_model"
+          test -f "$FW/Modules/module.modulemap"
+          test -d "$FW/Frameworks/gpupixel.framework"
+          echo "All checks passed."
+
+      - name: Package
+        script: |
+          cd build
+          zip -qry GPXBeauty.framework.zip GPXBeauty.framework
+          shasum -a 256 GPXBeauty.framework.zip
+
+    artifacts:
+      - build/GPXBeauty.framework.zip

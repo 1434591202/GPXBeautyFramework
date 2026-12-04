@@ -14,7 +14,18 @@ on:
   workflow_dispatch:   # allow manual runs from the Actions tab
 
 jobs:
+  # Cheap probe: if this job runs, the account can execute Actions and the
+  # macOS job is being cancelled for a runner-specific reason. If this ALSO
+  # gets cancelled instantly, the problem is account level, not macOS.
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Hello
+        run: echo "actions are working for this account"
+
   build:
+    needs: probe
     runs-on: macos-14
     timeout-minutes: 30
 
