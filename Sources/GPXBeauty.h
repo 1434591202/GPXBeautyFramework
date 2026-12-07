@@ -61,11 +61,41 @@ FOUNDATION_EXPORT NSInteger const GPXSetupResultFailed;
 
 - (void)detachPreview NS_SWIFT_NAME(detachPreview());
 
-/// Camera frames arrive in the sensor's native orientation. Without this the
-/// preview shows up upside down or sideways. Call once at startup and again
-/// whenever the device orientation changes.
-/// 0 = none, 1 = left, 2 = right, 3 = flipV, 4 = flipH, 7 = 180
-- (void)setInputRotation:(NSInteger)rotation NS_SWIFT_NAME(setInputRotation(_:));
+/// Rotate the frame and feed the pipeline in one call.
+///
+/// Rotation happens on the pixels here rather than via
+/// SourceRawData::SetRotation: that flag only rewrites texture coordinates
+/// while the source framebuffer keeps its original (landscape) size, so the
+/// preview Sink computed a wrong aspect ratio and the image looked hugely
+/// magnified. Rotating up-front keeps every stage consistent, matching what
+/// the Android implementation does with GPUPixel.rotateRgbaImage.
+///
+/// rotation: 0 none, 1 left, 2 right, 7 180.
+/// Pointer to an internal buffer holding the frame rotated upright.
+/// Reused between frames, so consume it before requesting another.
+/// Returns NULL on failure.
+- (const void * _Nullable)uprightBGRA:(const void *)data
+                                width:(int)width
+                               height:(int)height
+                          bytesPerRow:(int)bytesPerRow
+                             rotation:(NSInteger)rotation
+    NS_SWIFT_NAME(uprightBGRA(_:width:height:bytesPerRow:rotation:));
+
+/// Rotate, detect landmarks and feed the pipeline in one call.
+/// Detection and rendering therefore always see the same pixels.
+- (BOOL)processBGRADetecting:(const void *)data
+                       width:(int)width
+                      height:(int)height
+                 bytesPerRow:(int)bytesPerRow
+                    rotation:(NSInteger)rotation
+    NS_SWIFT_NAME(processBGRADetecting(_:width:height:bytesPerRow:rotation:));
+
+- (BOOL)processBGRA:(const void *)data
+              width:(int)width
+             height:(int)height
+        bytesPerRow:(int)bytesPerRow
+           rotation:(NSInteger)rotation
+    NS_SWIFT_NAME(processBGRA(_:width:height:bytesPerRow:rotation:));
 
 /// Feeds one camera frame as BGRA, which is what AVCapture delivers by default.
 - (BOOL)processBGRAData:(const void *)data

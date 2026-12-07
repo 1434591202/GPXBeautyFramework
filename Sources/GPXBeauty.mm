@@ -26,6 +26,8 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <cstdlib>
+#include <cstring>
 
 #include "gpupixel/gpupixel.h"
 
@@ -64,6 +66,9 @@ struct GPXState {
     float _lipstick;
     CGSize _inputSize;
     NSString *_lastError;
+    // Scratch buffer for pixel-level rotation (see -rotateBGRA:...).
+    void *_rotateBuffer;
+    NSUInteger _rotateBufferSize;
 }
 @end
 
@@ -92,11 +97,18 @@ struct GPXState {
         _lipstick = 0.0f;
         _inputSize = CGSizeZero;
         _lastError = nil;
+        _rotateBuffer = NULL;
+        _rotateBufferSize = 0;
     }
     return self;
 }
 
 - (void)dealloc {
+    if (_rotateBuffer) {
+        free(_rotateBuffer);
+        _rotateBuffer = NULL;
+        _rotateBufferSize = 0;
+    }
     delete _state;
     _state = nullptr;
 }
@@ -119,7 +131,16 @@ struct GPXState {
     // res/ and models/ are shipped inside this framework bundle by build.sh.
     NSBundle *bundle = [NSBundle bundleForClass:[GPXBeauty class]];
     NSString *root = [bundle bundlePath];
-    NSString *resDir = [bundle pathForResource:@"res" ofType:nil];
+    NSString *resDir = [self resourceSubdirectory:@"res"];
+
+    // If the resources were located through the main bundle fallback, derive
+    // the root from that path instead of bundlePath.
+    if (resDir.length > 0) {
+        NSString *parent = [resDir stringByDeletingLastPathComponent];
+        if (parent.length > 0) {
+            root = parent;
+        }
+    }
 
     if (resDir.length == 0) {
         [self setLastError:@"res/ not found inside GPXBeauty.framework"];
@@ -232,15 +253,162 @@ struct GPXState {
 
 #pragma mark - Frames
 
-/// Camera frames arrive in the sensor's native orientation. Without rotation
-/// the preview appears upside down or sideways, so the caller sets this once
-/// per device orientation change (and once at startup).
-/// 0 = NoRotation, 1 = RotateLeft, 2 = RotateRight, 3 = FlipVertical,
-/// 4 = FlipHorizontal, 7 = Rotate180
-- (void)setInputRotation:(NSInteger)rotation {
-    if (_state && _state->source) {
-        _state->source->SetRotation((RotationMode)rotation);
+/// Rotates a BGRA buffer by 90-degree steps into a destination buffer.
+///
+/// Why this exists instead of SourceRawData::SetRotation:
+/// that flag only changes the texture sampling coordinates used when drawing
+/// into the source framebuffer; the framebuffer itself keeps the original
+/// (landscape) dimensions. Downstream the preview Sink computes its aspect
+/// ratio from those dimensions, so a portrait feed looked hugely magnified.
+/// Rotating the pixels before they enter the pipeline keeps every stage
+/// consistent — same approach as the Android implementation, which calls
+/// GPUPixel.rotateRgbaImage at the same point.
+///
+/// rotation: 0 none, 1 left(270 CCW), 2 right(90 CW), 7 180.
+/// dst must be at least width*height*4 bytes; for 90/270 the output is
+/// height x width.
+- (void)rotateBGRA:(const void *)src
+             width:(int)width
+            height:(int)height
+       bytesPerRow:(int)bytesPerRow
+         rotation:(NSInteger)rotation
+               dst:(void *)dst {
+    if (!src || !dst || width <= 0 || height <= 0) {
+        return;
     }
+    const uint8_t *s = (const uint8_t *)src;
+    uint8_t *d = (uint8_t *)dst;
+
+    if (rotation == 0) {
+        for (int y = 0; y < height; y++) {
+            memcpy(d + y * width * 4, s + y * bytesPerRow, (size_t)width * 4);
+        }
+        return;
+    }
+
+    if (rotation == 180 || rotation == 7) {
+        for (int y = 0; y < height; y++) {
+            const uint8_t *srcRow = s + y * bytesPerRow;
+            uint8_t *dstRow = d + (height - 1 - y) * width * 4;
+            for (int x = 0; x < width; x++) {
+                const uint8_t *p = srcRow + x * 4;
+                uint8_t *q = dstRow + (width - 1 - x) * 4;
+                q[0] = p[0]; q[1] = p[1]; q[2] = p[2]; q[3] = p[3];
+            }
+        }
+        return;
+    }
+
+    // 90 CW (rotation == 2) or 270 CCW (rotation == 1).
+    // Output is height x width.
+    for (int y = 0; y < height; y++) {
+        const uint8_t *srcRow = s + y * bytesPerRow;
+        for (int x = 0; x < width; x++) {
+            const uint8_t *p = srcRow + x * 4;
+            int dx, dy, outW;
+            if (rotation == 2) {
+                outW = height;
+                dx = height - 1 - y;
+                dy = x;
+            } else {
+                outW = height;
+                dx = y;
+                dy = width - 1 - x;
+            }
+            uint8_t *q = d + ((size_t)dy * outW + dx) * 4;
+            q[0] = p[0]; q[1] = p[1]; q[2] = p[2]; q[3] = p[3];
+        }
+    }
+}
+
+/// Returns a pointer to an internal buffer holding the frame rotated upright.
+///
+/// The buffer is reused between frames and overwritten on the next call, so the
+/// caller must consume it (detect, process) before requesting another frame.
+/// Returns NULL on failure. Use -uprightSizeForWidth:height:rotation: to learn
+/// the output dimensions.
+- (const void *)uprightBGRA:(const void *)data
+                      width:(int)width
+                     height:(int)height
+                bytesPerRow:(int)bytesPerRow
+                   rotation:(NSInteger)rotation {
+    if (!data || width <= 0 || height <= 0) {
+        return NULL;
+    }
+    bool swap = (rotation == 1 || rotation == 2);
+    int outW = swap ? height : width;
+    int outH = swap ? width : height;
+    NSUInteger size = (NSUInteger)outW * outH * 4;
+    if (_rotateBufferSize < size) {
+        free(_rotateBuffer);
+        _rotateBuffer = malloc(size);
+        _rotateBufferSize = _rotateBuffer ? size : 0;
+        if (!_rotateBuffer) {
+            [self setLastError:@"rotate buffer allocation failed"];
+            return NULL;
+        }
+    }
+    [self rotateBGRA:data width:width height:height bytesPerRow:bytesPerRow
+            rotation:rotation dst:_rotateBuffer];
+    return _rotateBuffer;
+}
+
+/// Rotate, run face detection and feed the pipeline, all in one call.
+///
+/// Doing detection here (rather than exposing the upright buffer to Swift)
+/// keeps the pointer lifetime inside this file and guarantees detection and
+/// rendering see the same pixels.
+- (BOOL)processBGRADetecting:(const void *)data
+                       width:(int)width
+                      height:(int)height
+                 bytesPerRow:(int)bytesPerRow
+                    rotation:(NSInteger)rotation {
+    if (!_ready || !_state->source) {
+        return NO;
+    }
+    const void *upright = data;
+    int w = width;
+    int h = height;
+    int stride = bytesPerRow;
+    if (rotation != 0) {
+        upright = [self uprightBGRA:data width:width height:height
+                        bytesPerRow:bytesPerRow rotation:rotation];
+        if (upright == NULL) {
+            return NO;
+        }
+        bool swap = (rotation == 1 || rotation == 2);
+        w = swap ? height : width;
+        h = swap ? width : height;
+        stride = w * 4;
+    }
+
+    // Landmarks first so the same frame is used for detection and rendering.
+    [self detectAndApplyLandmarksBGRAData:upright width:w height:h bytesPerRow:stride];
+    return [self processBGRAData:upright width:w height:h bytesPerRow:stride];
+}
+
+/// Convenience: rotate then feed the pipeline in one call.
+- (BOOL)processBGRA:(const void *)data
+              width:(int)width
+             height:(int)height
+        bytesPerRow:(int)bytesPerRow
+           rotation:(NSInteger)rotation {
+    if (!_ready || !_state->source) {
+        return NO;
+    }
+    if (rotation == 0) {
+        return [self processBGRAData:data width:width height:height bytesPerRow:bytesPerRow];
+    }
+    const void *upright = [self uprightBGRA:data width:width height:height
+                                bytesPerRow:bytesPerRow rotation:rotation];
+    if (upright == NULL) {
+        return NO;
+    }
+    bool swap = (rotation == 1 || rotation == 2);
+    int outW = swap ? height : width;
+    int outH = swap ? width : height;
+    return [self processBGRAData:upright width:outW height:outH
+                     bytesPerRow:outW * 4];
 }
 
 - (BOOL)processBGRAData:(const void *)data
@@ -413,8 +581,38 @@ struct GPXState {
 - (BOOL)isReady { return _ready; }
 
 - (BOOL)isFaceDetectAvailable {
+    return [self modelsDirectory].length > 0;
+}
+
+/// Locates models/ and res/ inside this framework's own bundle.
+///
+/// bundleForClass: normally resolves to GPXBeauty.framework, but when the
+/// framework is embedded the bundle path can also be derived from the main
+/// bundle's Frameworks folder. Both are checked so resource lookup does not
+/// silently fail and disable face detection.
+- (NSString *)resourceSubdirectory:(NSString *)name {
     NSBundle *bundle = [NSBundle bundleForClass:[GPXBeauty class]];
-    return [bundle pathForResource:@"models" ofType:nil].length > 0;
+    NSString *path = [bundle pathForResource:name ofType:nil];
+    if (path.length > 0) {
+        return path;
+    }
+    NSString *exe = [NSBundle mainBundle].executablePath;
+    NSString *frameworks = [exe stringByDeletingLastPathComponent];
+    NSArray<NSString *> *candidates = @[
+        [frameworks stringByAppendingPathComponent:@"Frameworks/GPXBeauty.framework"],
+        [frameworks stringByAppendingPathComponent:@"GPXBeauty.framework"],
+    ];
+    for (NSString *fw in candidates) {
+        NSString *candidate = [fw stringByAppendingPathComponent:name];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
+            return candidate;
+        }
+    }
+    return @"";
+}
+
+- (NSString *)modelsDirectory {
+    return [self resourceSubdirectory:@"models"];
 }
 
 - (void)teardown {
