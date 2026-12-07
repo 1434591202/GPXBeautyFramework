@@ -198,6 +198,24 @@ struct GPXState {
         [self setLastError:@"SinkView creation failed"];
         return NO;
     }
+
+    // SinkView 内部会往 view 上加一个 ObjcView 子视图，这才是真正的渲染层。
+    // ObjcView 有 -setFillMode: 但没有通过 SinkView 暴露，
+    // 而它默认是 PreserveAspectRatio（会留黑边、铺不满取景框），
+    // 所以这里直接对最后一个子视图发消息，改成 PreserveAspectRatioAndFill。
+    // 枚举取值来自 gpupixel::SinkRender::FillMode：Stretch=0, Preserve=1, Fill=2。
+    UIView *renderView = view.subviews.lastObject;
+    if (renderView != nil) {
+        SEL sel = NSSelectorFromString(@"setFillMode:");
+        if ([renderView respondsToSelector:sel]) {
+            using SetFillModeFn = void (*)(id, SEL, int);
+            SetFillModeFn fn = (SetFillModeFn)[renderView methodForSelector:sel];
+            if (fn) {
+                fn(renderView, sel, 2);  // PreserveAspectRatioAndFill
+            }
+        }
+    }
+
     _state->tail->AddSink(_state->preview);
     return YES;
 }
@@ -213,6 +231,17 @@ struct GPXState {
 }
 
 #pragma mark - Frames
+
+/// Camera frames arrive in the sensor's native orientation. Without rotation
+/// the preview appears upside down or sideways, so the caller sets this once
+/// per device orientation change (and once at startup).
+/// 0 = NoRotation, 1 = RotateLeft, 2 = RotateRight, 3 = FlipVertical,
+/// 4 = FlipHorizontal, 7 = Rotate180
+- (void)setInputRotation:(NSInteger)rotation {
+    if (_state && _state->source) {
+        _state->source->SetRotation((RotationMode)rotation);
+    }
+}
 
 - (BOOL)processBGRAData:(const void *)data
                   width:(int)width

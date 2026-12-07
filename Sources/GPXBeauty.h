@@ -61,6 +61,12 @@ FOUNDATION_EXPORT NSInteger const GPXSetupResultFailed;
 
 - (void)detachPreview NS_SWIFT_NAME(detachPreview());
 
+/// Camera frames arrive in the sensor's native orientation. Without this the
+/// preview shows up upside down or sideways. Call once at startup and again
+/// whenever the device orientation changes.
+/// 0 = none, 1 = left, 2 = right, 3 = flipV, 4 = flipH, 7 = 180
+- (void)setInputRotation:(NSInteger)rotation NS_SWIFT_NAME(setInputRotation(_:));
+
 /// Feeds one camera frame as BGRA, which is what AVCapture delivers by default.
 - (BOOL)processBGRAData:(const void *)data
                   width:(int)width
